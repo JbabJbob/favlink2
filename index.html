@@ -1,0 +1,1268 @@
+# ==============================================================================
+# 프로젝트명: Infinite MindMap AI (다중 카테고리 벤다이어그램 & AI 동적 분류 버전)
+# 설명: 별도 패키지 설치 없이 파이썬 기본 내장 라이브러리만으로 실행됩니다.
+#       - AI가 고정된 목록을 넘어 단어/문맥에 맞는 다중 카테고리를 동적으로 생성
+#         (예: '고양이' -> ['동물', '애완동물'], '피자' -> ['음식', '이탈리아 요리'])
+#       - 중복 카테고리를 가진 노드는 여러 카테고리 영역에 동시에 걸쳐 교집합 형성
+#       - 각 노드 클릭 시 의견 펼치기 및 나무위키 문서 이동 하이퍼링크 제공
+# ==============================================================================
+
+import hashlib
+import json
+import math
+import random
+import re
+import threading
+import urllib.parse
+import urllib.request
+import webbrowser
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+# 메모리에 저장될 마인드맵 노드 리스트
+nodes_storage = []
+
+# 30개의 명확한 대분류 카테고리 및 고유 컬러/이모지 정의
+PREDEFINED_CATEGORIES = [
+    {"name": "아이돌", "emoji": "🎤", "color": "#ec4899"},
+    {"name": "배우", "emoji": "🎭", "color": "#f43f5e"},
+    {"name": "가수/뮤지션", "emoji": "🎧", "color": "#d946ef"},
+    {"name": "유튜버/스트리머", "emoji": "📺", "color": "#ef4444"},
+    {"name": "영화", "emoji": "🎬", "color": "#8b5cf6"},
+    {"name": "애니메이션/만화", "emoji": "🗯️", "color": "#6366f1"},
+    {"name": "웹툰/소설", "emoji": "📖", "color": "#3b82f6"},
+    {"name": "방송/예능", "emoji": "📡", "color": "#0ea5e9"},
+    {"name": "게임", "emoji": "🎮", "color": "#10b981"},
+    {"name": "보드게임/퍼즐", "emoji": "🎲", "color": "#14b8a6"},
+    {"name": "동물", "emoji": "🦁", "color": "#f59e0b"},
+    {"name": "애완동물", "emoji": "🐾", "color": "#f97316"},
+    {"name": "식물/자연", "emoji": "🌿", "color": "#22c55e"},
+    {"name": "음식/디저트", "emoji": "🍽️", "color": "#fb7185"},
+    {"name": "카페/음료", "emoji": "🧋", "color": "#a855f7"},
+    {"name": "여행/장소", "emoji": "✈️", "color": "#06b6d4"},
+    {"name": "스포츠/운동", "emoji": "⚽", "color": "#84cc16"},
+    {"name": "음악/악기", "emoji": "🎹", "color": "#c084fc"},
+    {"name": "그림/미술", "emoji": "🎨", "color": "#f472b6"},
+    {"name": "책/독서", "emoji": "📚", "color": "#2563eb"},
+    {"name": "과학/우주", "emoji": "🪐", "color": "#4f46e5"},
+    {"name": "IT/프로그래밍", "emoji": "💻", "color": "#0284c7"},
+    {"name": "패션/뷰티", "emoji": "👗", "color": "#e11d48"},
+    {"name": "자동차/탈것", "emoji": "🚗", "color": "#475569"},
+    {"name": "역사/인물", "emoji": "🏛️", "color": "#b45309"},
+    {"name": "공부/과목", "emoji": "✏️", "color": "#0d9488"},
+    {"name": "취미/수집", "emoji": "🧸", "color": "#eab308"},
+    {"name": "쇼핑/브랜드", "emoji": "🛍️", "color": "#db2777"},
+    {"name": "친구/가족", "emoji": "💖", "color": "#e879f9"},
+    {"name": "기타", "emoji": "✨", "color": "#64748b"},
+]
+
+CATEGORY_MAP = {c["name"]: c for c in PREDEFINED_CATEGORIES}
+
+
+def get_category_style(cat_name: str) -> dict:
+    """30개 기본 카테고리 스타일을 반환하거나 새 카테고리 스타일을 생성합니다."""
+    if cat_name in CATEGORY_MAP:
+        return {"color": CATEGORY_MAP[cat_name]["color"], "emoji": CATEGORY_MAP[cat_name]["emoji"]}
+    return {"color": "#64748b", "emoji": "✨"}
+
+
+def search_namu_candidates(query: str) -> list[dict]:
+    """입력한 검색어와 관련된 나무위키 연관 문서(부분 일치 포함) 목록을 조회합니다."""
+    q = query.strip()
+    if not q:
+        return []
+
+    encoded = urllib.parse.quote(q)
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    }
+    candidates = []
+    seen_titles = set()
+
+    # 1순위: 제목 부분 일치 연관 검색 (예: '북성초등학교' -> '마산북성초등학교', '서울북성초등학교')
+    try:
+        intitle_api = f"https://ko.wikipedia.org/w/api.php?action=query&list=search&srsearch=intitle:{encoded}&srlimit=10&format=json"
+        req = urllib.request.Request(intitle_api, headers=headers)
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            results = data.get("query", {}).get("search", [])
+            for item in results:
+                title = str(item.get("title", "")).strip()
+                snippet = re.sub(r"<[^>]*>?", "", str(item.get("snippet", ""))).strip()
+                if title and title not in seen_titles:
+                    seen_titles.add(title)
+                    candidates.append({
+                        "title": title,
+                        "desc": snippet[:45] + ("..." if len(snippet) > 45 else "") if snippet else f"나무위키 '{title}' 연관 문서",
+                        "url": f"https://namu.wiki/w/{urllib.parse.quote(title)}"
+                    })
+    except Exception:
+        pass
+
+    # 2순위: 일반 연관 검색어 보완
+    if len(candidates) < 6:
+        try:
+            broad_api = f"https://ko.wikipedia.org/w/api.php?action=query&list=search&srsearch={encoded}&srlimit=8&format=json"
+            req = urllib.request.Request(broad_api, headers=headers)
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                results = data.get("query", {}).get("search", [])
+                for item in results:
+                    title = str(item.get("title", "")).strip()
+                    snippet = re.sub(r"<[^>]*>?", "", str(item.get("snippet", ""))).strip()
+                    if title and title not in seen_titles:
+                        seen_titles.add(title)
+                        candidates.append({
+                            "title": title,
+                            "desc": snippet[:45] + ("..." if len(snippet) > 45 else "") if snippet else f"나무위키 '{title}' 연관 문서",
+                            "url": f"https://namu.wiki/w/{urllib.parse.quote(title)}"
+                        })
+        except Exception:
+            pass
+
+    # 입력한 단어를 제목에 포함하는 연관 문서를 상단으로 정렬
+    candidates.sort(key=lambda x: (1 if q in x["title"] else 0), reverse=True)
+
+    # 사용자가 입력한 원문 그대로의 나무위키 문서 옵션도 항상 포함
+    if q not in seen_titles:
+        candidates.append({
+            "title": q,
+            "desc": f"입력한 이름 그대로 나무위키 '{q}' 연결",
+            "url": f"https://namu.wiki/w/{encoded}"
+        })
+
+    return candidates[:8]
+    """단어가 속한 여러 카테고리의 중심점들을 계산해 교집합(중간) 영역에 배치합니다."""
+    related_centers = []
+    for cat in categories:
+        cat_nodes = [n for n in nodes_storage if cat in n.get("categories", [])]
+        if cat_nodes:
+            cx = sum(n["x"] for n in cat_nodes) / len(cat_nodes)
+            cy = sum(n["y"] for n in cat_nodes) / len(cat_nodes)
+            related_centers.append((cx, cy))
+
+    if related_centers:
+        # 속한 여러 카테고리의 무게중심(교집합 지점) 계산
+        avg_x = sum(pt[0] for pt in related_centers) / len(related_centers)
+        avg_y = sum(pt[1] for pt in related_centers) / len(related_centers)
+        angle = random.uniform(0, 2 * math.pi)
+        dist = random.uniform(95, 155) if len(related_centers) > 1 else random.uniform(125, 180)
+        return round(avg_x + math.cos(angle) * dist, 1), round(avg_y + math.sin(angle) * dist, 1)
+    else:
+        for _ in range(35):
+            x = random.uniform(-360, 360)
+            y = random.uniform(-240, 200)
+            too_close = any(math.hypot(n["x"] - x, n["y"] - y) < 190 for n in nodes_storage)
+            if not too_close:
+                return round(x, 1), round(y, 1)
+        return round(random.uniform(-300, 300), 1), round(random.uniform(-200, 160), 1)
+
+
+# 웹 UI (Infinite Craft 스타일 + 하단 버튼 -> 중앙 모달 3단계 입력 + 나무위키 문서 선택)
+HTML_TEMPLATE = """<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Infinite MindMap - 우리 반 최애 마인드맵</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;500;700;800&display=swap" rel="stylesheet">
+    <style>
+        body {
+            font-family: 'Noto Sans KR', sans-serif;
+            overflow: hidden;
+            user-select: none;
+            margin: 0;
+            background-color: #ffffff;
+        }
+        #viewport {
+            background-image: radial-gradient(rgba(148, 163, 184, 0.45) 1px, transparent 1px);
+            background-size: 36px 36px;
+            cursor: grab;
+        }
+        #viewport:active {
+            cursor: grabbing;
+        }
+        @keyframes popIn {
+            0% { opacity: 0; scale: 0.4; }
+            80% { opacity: 1; scale: 1.05; }
+            100% { opacity: 1; scale: 1; }
+        }
+        @keyframes modalPop {
+            0% { opacity: 0; transform: scale(0.94) translateY(10px); }
+            100% { opacity: 1; transform: scale(1) translateY(0); }
+        }
+        .animate-modal {
+            animation: modalPop 0.22s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+        }
+        .craft-item {
+            position: absolute;
+            transform: translate(-50%, -50%);
+            animation: popIn 0.28s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+            background: #ffffff;
+            border: 1.5px solid #e2e8f0;
+            border-radius: 14px;
+            box-shadow: 0 3px 10px rgba(0, 0, 0, 0.06);
+            transition: box-shadow 0.2s, border-color 0.2s, background-color 0.2s;
+            cursor: grab;
+            will-change: left, top;
+        }
+        .craft-item:hover {
+            background: #f8fafc;
+            border-color: #94a3b8;
+            box-shadow: 0 8px 20px rgba(0, 0, 0, 0.12);
+            z-index: 30;
+        }
+        .craft-item.expanded {
+            z-index: 35;
+            box-shadow: 0 12px 28px rgba(0, 0, 0, 0.14);
+        }
+        .craft-item:active {
+            cursor: grabbing;
+        }
+        .zoom-out-mode .craft-item {
+            opacity: 0;
+            pointer-events: none;
+            transform: translate(-50%, -50%) scale(0.8);
+            transition: opacity 0.25s ease, transform 0.25s ease;
+        }
+        #nodeLayer {
+            transition: opacity 0.25s ease;
+        }
+    </style>
+</head>
+<body class="w-screen h-screen bg-white text-slate-900 relative">
+
+    <!-- 상단 좌측 타이틀 -->
+    <div class="fixed top-4 left-4 z-40 pointer-events-none">
+        <div class="flex items-center gap-2">
+            <span class="text-lg font-extrabold tracking-tight text-slate-900 select-none">Infinite MindMap</span>
+            <span class="px-2 py-0.5 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-600 text-[10px] font-bold">30개 카테고리 · 나무위키 연동</span>
+        </div>
+        <p class="text-[11px] text-slate-400 mt-0.5">배경 드래그: 이동 · 휠: 확대/축소 · 단어 클릭: 의견 & 나무위키</p>
+    </div>
+
+    <!-- 상단 우측 심플 컨트롤 -->
+    <div class="fixed top-4 right-4 z-40 flex items-center gap-1.5">
+        <button onclick="zoomBy(0.15)" title="확대" class="w-8 h-8 rounded-lg bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 font-bold shadow-sm flex items-center justify-center transition active:scale-95">+</button>
+        <button onclick="zoomBy(-0.15)" title="축소" class="w-8 h-8 rounded-lg bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 font-bold shadow-sm flex items-center justify-center transition active:scale-95">−</button>
+        <button onclick="resetView()" id="zoomResetBtn" title="원래 크기/중앙으로" class="px-2.5 h-8 rounded-lg bg-white border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-600 shadow-sm transition active:scale-95">100%</button>
+        <button onclick="clearAllNodes()" class="px-3 h-8 rounded-lg bg-white border border-slate-200 hover:bg-rose-50 hover:text-rose-600 hover:border-rose-200 text-xs font-semibold text-slate-600 shadow-sm transition active:scale-95">Clear</button>
+    </div>
+
+    <!-- 토스트 알림 -->
+    <div id="toast" class="fixed top-16 left-1/2 -translate-x-1/2 z-50 px-4 py-1.5 rounded-full bg-slate-900 text-white text-xs font-medium shadow-md opacity-0 transition-opacity duration-300 pointer-events-none"></div>
+
+    <!-- 무한 캔버스 뷰포트 -->
+    <div id="viewport" class="w-full h-full relative overflow-hidden">
+        <div id="world" class="absolute left-1/2 top-1/2 w-0 h-0 origin-center">
+            <svg id="svgLayer" class="overflow-visible pointer-events-none" style="position:absolute; left:0; top:0; width:1px; height:1px;">
+                <defs id="svgDefs"></defs>
+                <g id="groupLayer"></g>
+                <g id="lineLayer"></g>
+            </svg>
+            <div id="nodeLayer"></div>
+        </div>
+
+        <div id="emptyGuide" class="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
+            <p class="text-slate-300 text-sm font-medium">아래 버튼을 눌러 내가 가장 좋아하는 것을 추가해 보세요!</p>
+        </div>
+    </div>
+
+    <!-- 하단 입력창 열기 버튼 -->
+    <div class="fixed bottom-6 left-1/2 -translate-x-1/2 z-40">
+        <button onclick="openInputModal()" class="px-6 py-3.5 rounded-full bg-slate-900 hover:bg-indigo-600 text-white text-sm font-bold shadow-xl shadow-slate-900/20 flex items-center gap-2 transition-all hover:scale-105 active:scale-95">
+            <span class="text-base leading-none">+</span>
+            <span>좋아하는 것 추가하기</span>
+        </button>
+    </div>
+
+    <!-- 화면 중앙 팝업 입력창 모달 -->
+    <div id="inputModal" class="hidden fixed inset-0 z-50 bg-slate-900/45 backdrop-blur-xs flex items-center justify-center p-4" onclick="if(event.target === this) closeInputModal()">
+        <div class="bg-white rounded-3xl shadow-2xl border border-slate-200 max-w-lg w-full p-6 animate-modal max-h-[90vh] overflow-y-auto">
+            <div class="flex items-center justify-between pb-3 border-b border-slate-100">
+                <div>
+                    <h2 class="text-base font-extrabold text-slate-900">✨ 내 최애 / 좋아하는 것 등록</h2>
+                    <p class="text-[11px] text-slate-400 mt-0.5">단계별로 선택하고 정확한 나무위키 문서를 연결해 주세요.</p>
+                </div>
+                <button onclick="closeInputModal()" class="w-8 h-8 rounded-full hover:bg-slate-100 text-slate-400 hover:text-slate-700 font-bold text-sm flex items-center justify-center">✕</button>
+            </div>
+
+            <form onsubmit="handleAddNode(event)" class="mt-4 flex flex-col gap-4">
+                <!-- 1. 학년/반 선택 -->
+                <div>
+                    <label class="block text-xs font-extrabold text-slate-700 mb-1.5">
+                        <span class="text-indigo-600">1.</span> 학년 / 반 선택
+                    </label>
+                    <div class="grid grid-cols-2 gap-2">
+                        <select id="gradeSelect" required class="w-full px-3 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-xs font-semibold text-slate-800 focus:outline-none focus:border-indigo-500 focus:bg-white">
+                            <option value="1학년">1학년</option>
+                            <option value="2학년">2학년</option>
+                            <option value="3학년">3학년</option>
+                        </select>
+                        <select id="classSelect" required class="w-full px-3 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-xs font-semibold text-slate-800 focus:outline-none focus:border-indigo-500 focus:bg-white">
+                            <option value="1반">1반</option>
+                            <option value="2반">2반</option>
+                            <option value="3반">3반</option>
+                            <option value="4반">4반</option>
+                            <option value="5반">5반</option>
+                            <option value="6반">6반</option>
+                            <option value="7반">7반</option>
+                            <option value="8반">8반</option>
+                        </select>
+                    </div>
+                </div>
+
+                <!-- 2. 카테고리 고르기 (30개 대분류) -->
+                <div>
+                    <div class="flex items-center justify-between mb-1.5">
+                        <label class="text-xs font-extrabold text-slate-700">
+                            <span class="text-indigo-600">2.</span> 카테고리 고르기 <span class="text-[11px] font-normal text-slate-400">(30개 큰 분류)</span>
+                        </label>
+                        <span id="selectedCatBadge" class="text-[11px] font-bold text-indigo-600">선택됨: 아이돌</span>
+                    </div>
+                    <div id="categoryGrid" class="grid grid-cols-3 sm:grid-cols-4 gap-1.5 max-h-40 overflow-y-auto p-1.5 bg-slate-50 rounded-2xl border border-slate-200/80">
+                        <!-- JS로 30개 카테고리 버튼 렌더링 -->
+                    </div>
+                </div>
+
+                <!-- 3. 최애/가장 좋아하는 것 입력 + 나무위키 문서 선택 -->
+                <div>
+                    <label class="block text-xs font-extrabold text-slate-700 mb-1.5">
+                        <span class="text-indigo-600">3.</span> 최애 / 가장 좋아하는 것 입력
+                    </label>
+                    <div class="relative">
+                        <input 
+                            type="text" 
+                            id="keywordInput" 
+                            placeholder="예: 카리나, 진격의 거인, 고양이, 마인크래프트..." 
+                            autocomplete="off"
+                            maxlength="30"
+                            required
+                            oninput="onKeywordTyping(this.value)"
+                            class="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-xs font-semibold text-slate-800 placeholder-slate-400 focus:outline-none focus:border-indigo-500 focus:bg-white"
+                        >
+                        <span id="searchSpinner" class="hidden absolute right-3 top-2.5 text-[11px] text-indigo-500 font-bold">검색중...</span>
+                    </div>
+
+                    <!-- 하단에 뜨는 나무위키 문서 후보 리스트 -->
+                    <div id="namuCandidatesBox" class="hidden mt-2 bg-emerald-50/60 border border-emerald-200/80 rounded-2xl p-2">
+                        <div class="flex items-center justify-between px-1 mb-1">
+                            <span class="text-[11px] font-bold text-emerald-700">📚 알맞은 나무위키 문서를 선택해 주세요</span>
+                            <span id="selectedDocStatus" class="text-[10px] font-semibold text-emerald-600"></span>
+                        </div>
+                        <div id="namuCandidatesList" class="flex flex-col gap-1 max-h-36 overflow-y-auto"></div>
+                    </div>
+                </div>
+
+                <!-- 4. 좋아하는 이유 -->
+                <div>
+                    <label class="block text-xs font-extrabold text-slate-700 mb-1.5">
+                        <span class="text-indigo-600">4.</span> 좋아하는 이유
+                    </label>
+                    <input 
+                        type="text" 
+                        id="reasonInput" 
+                        placeholder="왜 가장 좋아하는지 간단히 적어주세요!" 
+                        autocomplete="off"
+                        maxlength="60"
+                        required
+                        class="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:border-indigo-500 focus:bg-white"
+                    >
+                </div>
+
+                <!-- 하단 제출 버튼 -->
+                <div class="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                    <button type="button" onclick="closeInputModal()" class="px-4 py-2.5 rounded-xl text-xs font-bold text-slate-500 hover:bg-slate-100 transition">
+                        취소
+                    </button>
+                    <button type="submit" id="submitBtn" class="px-6 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-md transition active:scale-95">
+                        마인드맵에 추가하기
+                    </button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <script>
+        let nodes = [];
+        let predefinedCategories = [];
+        let categoryStyles = {};
+        const expandedNodeIds = new Set();
+
+        // 모달 입력 상태
+        let selectedCategory = '아이돌';
+        let selectedNamuTitle = '';
+        let selectedNamuUrl = '';
+        let searchDebounceTimer = null;
+
+        let panX = 0;
+        let panY = 0;
+        let scale = 1.0;
+
+        let draggingNode = null;
+        let isPanning = false;
+        let startClientX = 0;
+        let startClientY = 0;
+        let startNodeX = 0;
+        let startNodeY = 0;
+        let startPanX = 0;
+        let startPanY = 0;
+        let hasMoved = false;
+
+        const viewport = document.getElementById('viewport');
+        const world = document.getElementById('world');
+        const svgDefs = document.getElementById('svgDefs');
+        const nodeLayer = document.getElementById('nodeLayer');
+        const lineLayer = document.getElementById('lineLayer');
+        const groupLayer = document.getElementById('groupLayer');
+        const emptyGuide = document.getElementById('emptyGuide');
+        const gradeSelect = document.getElementById('gradeSelect');
+        const classSelect = document.getElementById('classSelect');
+        const keywordInput = document.getElementById('keywordInput');
+        const reasonInput = document.getElementById('reasonInput');
+        const submitBtn = document.getElementById('submitBtn');
+        const zoomResetBtn = document.getElementById('zoomResetBtn');
+        const toastEl = document.getElementById('toast');
+        let toastTimer;
+        let panAnimId = null;
+
+        function ensureFloatParams(node) {
+            if (node.phaseX === undefined) {
+                node.phaseX = Math.random() * Math.PI * 2;
+                node.phaseY = Math.random() * Math.PI * 2;
+                node.speedX = 0.0012 + Math.random() * 0.0009;
+                node.speedY = 0.0012 + Math.random() * 0.0009;
+                node.ampX = 5 + Math.random() * 5;
+                node.ampY = 5 + Math.random() * 5;
+                node.renderX = node.x;
+                node.renderY = node.y;
+            }
+        }
+
+        function showToast(msg) {
+            clearTimeout(toastTimer);
+            toastEl.textContent = msg;
+            toastEl.classList.remove('opacity-0');
+            toastTimer = setTimeout(() => toastEl.classList.add('opacity-0'), 2800);
+        }
+
+        const OVERVIEW_ZOOM_THRESHOLD = 0.65;
+
+        function updateCameraTransform() {
+            world.style.transform = `translate(${panX}px, ${panY}px) scale(${scale})`;
+            viewport.style.backgroundPosition = `${panX}px ${panY}px`;
+
+            if (scale < 0.55) {
+                viewport.style.backgroundImage = 'none';
+            } else {
+                const dotAlpha = Math.min(0.45, Math.max(0.08, (scale - 0.5) * 0.75)).toFixed(2);
+                const gridStep = scale < 0.8 ? 48 * scale : 36 * scale;
+                viewport.style.backgroundImage = `radial-gradient(rgba(148, 163, 184, ${dotAlpha}) 1px, transparent 1px)`;
+                viewport.style.backgroundSize = `${gridStep}px ${gridStep}px`;
+            }
+
+            if (scale <= OVERVIEW_ZOOM_THRESHOLD) {
+                world.classList.add('zoom-out-mode');
+            } else {
+                world.classList.remove('zoom-out-mode');
+            }
+
+            zoomResetBtn.textContent = `${Math.round(scale * 100)}%`;
+        }
+
+        function smoothPanTo(targetX, targetY, targetScale = Math.max(scale, 1.0)) {
+            if (panAnimId) cancelAnimationFrame(panAnimId);
+            const startX = panX;
+            const startY = panY;
+            const startS = scale;
+            const destX = -targetX * targetScale;
+            const destY = -targetY * targetScale - 25;
+            const duration = 550;
+            const startTime = performance.now();
+
+            function step(now) {
+                const elapsed = now - startTime;
+                const t = Math.min(1, elapsed / duration);
+                const ease = 1 - Math.pow(1 - t, 3);
+
+                scale = +(startS + (targetScale - startS) * ease).toFixed(3);
+                panX = startX + (destX - startX) * ease;
+                panY = startY + (destY - startY) * ease;
+                updateCameraTransform();
+
+                if (t < 1) {
+                    panAnimId = requestAnimationFrame(step);
+                } else {
+                    panAnimId = null;
+                }
+            }
+            panAnimId = requestAnimationFrame(step);
+        }
+
+        function zoomBy(delta, centerX = window.innerWidth / 2, centerY = window.innerHeight / 2) {
+            const prevScale = scale;
+            scale = Math.min(2.5, Math.max(0.25, +(scale + delta).toFixed(2)));
+            if (scale === prevScale) return;
+
+            const worldOriginX = window.innerWidth / 2 + panX;
+            const worldOriginY = window.innerHeight / 2 + panY;
+            const ratio = scale / prevScale;
+
+            panX -= (centerX - worldOriginX) * (ratio - 1);
+            panY -= (centerY - worldOriginY) * (ratio - 1);
+            updateCameraTransform();
+        }
+
+        function resetView() {
+            panX = 0;
+            panY = 0;
+            scale = 1.0;
+            updateCameraTransform();
+        }
+
+        viewport.addEventListener('wheel', (e) => {
+            e.preventDefault();
+            const delta = e.deltaY < 0 ? 0.1 : -0.1;
+            zoomBy(delta, e.clientX, e.clientY);
+        }, { passive: false });
+
+        viewport.addEventListener('mousedown', (e) => {
+            if (e.target === viewport || e.target === world) {
+                isPanning = true;
+                startClientX = e.clientX;
+                startClientY = e.clientY;
+                startPanX = panX;
+                startPanY = panY;
+            }
+        });
+
+        window.addEventListener('DOMContentLoaded', async () => {
+            updateCameraTransform();
+            const res = await fetch('/api/nodes');
+            const data = await res.json();
+            nodes = data.nodes;
+            predefinedCategories = data.categories || [];
+            predefinedCategories.forEach(c => {
+                categoryStyles[c.name] = { color: c.color, emoji: c.emoji };
+            });
+            renderCategoryGrid();
+            nodes.forEach(ensureFloatParams);
+            renderAll();
+            requestAnimationFrame(animateFloating);
+        });
+
+        // 30개 카테고리 선택 그리드 렌더링
+        function renderCategoryGrid() {
+            const grid = document.getElementById('categoryGrid');
+            grid.innerHTML = '';
+            predefinedCategories.forEach(cat => {
+                const isSelected = selectedCategory === cat.name;
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = `px-2 py-1.5 rounded-xl text-left text-[11px] font-bold flex items-center gap-1 transition truncate border ${
+                    isSelected
+                        ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                        : 'bg-white text-slate-700 border-slate-200/80 hover:border-indigo-300 hover:bg-indigo-50/40'
+                }`;
+                btn.innerHTML = `<span>${cat.emoji}</span><span class="truncate">${cat.name}</span>`;
+                btn.onclick = () => {
+                    selectedCategory = cat.name;
+                    document.getElementById('selectedCatBadge').textContent = `선택됨: ${cat.emoji} ${cat.name}`;
+                    renderCategoryGrid();
+                };
+                grid.appendChild(btn);
+            });
+        }
+
+        function openInputModal() {
+            document.getElementById('inputModal').classList.remove('hidden');
+            keywordInput.value = '';
+            reasonInput.value = '';
+            selectedNamuTitle = '';
+            selectedNamuUrl = '';
+            document.getElementById('namuCandidatesBox').classList.add('hidden');
+            setTimeout(() => keywordInput.focus(), 60);
+        }
+
+        function closeInputModal() {
+            document.getElementById('inputModal').classList.add('hidden');
+        }
+
+        // 키워드 입력 시 나무위키 문서 후보 실시간 검색
+        function onKeywordTyping(val) {
+            const q = val.trim();
+            selectedNamuTitle = q;
+            selectedNamuUrl = q ? `https://namu.wiki/w/${encodeURIComponent(q)}` : '';
+            document.getElementById('selectedDocStatus').textContent = q ? `선택: ${q}` : '';
+
+            clearTimeout(searchDebounceTimer);
+            const box = document.getElementById('namuCandidatesBox');
+            const spinner = document.getElementById('searchSpinner');
+
+            if (!q) {
+                box.classList.add('hidden');
+                spinner.classList.add('hidden');
+                return;
+            }
+
+            spinner.classList.remove('hidden');
+            searchDebounceTimer = setTimeout(async () => {
+                try {
+                    const res = await fetch(`/api/search_namu?q=${encodeURIComponent(q)}`);
+                    const data = await res.json();
+                    renderNamuCandidates(data.candidates || []);
+                } finally {
+                    spinner.classList.add('hidden');
+                }
+            }, 300);
+        }
+
+        function renderNamuCandidates(candidates) {
+            const box = document.getElementById('namuCandidatesBox');
+            const list = document.getElementById('namuCandidatesList');
+            if (!candidates.length) {
+                box.classList.add('hidden');
+                return;
+            }
+
+            box.classList.remove('hidden');
+            list.innerHTML = '';
+            candidates.forEach((item, idx) => {
+                if (idx === 0 && !selectedNamuUrl) {
+                    selectedNamuTitle = item.title;
+                    selectedNamuUrl = item.url;
+                }
+                const isSelected = selectedNamuTitle === item.title;
+                const row = document.createElement('button');
+                row.type = 'button';
+                row.className = `w-full px-2.5 py-1.5 rounded-xl text-left flex items-center justify-between gap-2 transition border ${
+                    isSelected
+                        ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
+                        : 'bg-white text-slate-700 border-emerald-100 hover:border-emerald-400'
+                }`;
+                row.innerHTML = `
+                    <div class="min-w-0 flex-1">
+                        <div class="text-xs font-bold truncate">${item.title}</div>
+                        <div class="text-[10px] truncate ${isSelected ? 'text-emerald-100' : 'text-slate-400'}">${item.desc}</div>
+                    </div>
+                    <span class="text-[10px] font-bold shrink-0 px-1.5 py-0.5 rounded ${isSelected ? 'bg-white/20 text-white' : 'bg-emerald-50 text-emerald-700'}">
+                        ${isSelected ? '✓ 선택됨' : '선택'}
+                    </span>
+                `;
+                row.onclick = () => {
+                    selectedNamuTitle = item.title;
+                    selectedNamuUrl = item.url;
+                    keywordInput.value = item.title;
+                    document.getElementById('selectedDocStatus').textContent = `연결됨: ${item.title}`;
+                    renderNamuCandidates(candidates);
+                };
+                list.appendChild(row);
+            });
+        }
+
+        function animateFloating(time) {
+            if (nodes.length > 0) {
+                nodes.forEach(node => {
+                    ensureFloatParams(node);
+                    if (draggingNode && draggingNode.id === node.id) {
+                        node.renderX = node.x;
+                        node.renderY = node.y;
+                    } else {
+                        node.renderX = node.x + Math.sin(time * node.speedX + node.phaseX) * node.ampX;
+                        node.renderY = node.y + Math.cos(time * node.speedY + node.phaseY) * node.ampY;
+                    }
+                    const el = nodeLayer.querySelector(`[data-id="${node.id}"]`);
+                    if (el) {
+                        el.style.left = `${node.renderX}px`;
+                        el.style.top = `${node.renderY}px`;
+                    }
+                });
+                renderLinesAndGroups();
+            }
+            requestAnimationFrame(animateFloating);
+        }
+
+        async function handleAddNode(e) {
+            e.preventDefault();
+            const grade = `${gradeSelect.value} ${classSelect.value}`;
+            const text = (selectedNamuTitle || keywordInput.value).trim();
+            const reason = reasonInput.value.trim();
+            const namuUrl = selectedNamuUrl || `https://namu.wiki/w/${encodeURIComponent(text)}`;
+            if (!text || !reason || !selectedCategory) return;
+
+            submitBtn.disabled = true;
+            submitBtn.textContent = '추가 중...';
+
+            try {
+                const res = await fetch('/api/nodes', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        grade,
+                        category: selectedCategory,
+                        text,
+                        reason,
+                        namu_url: namuUrl
+                    })
+                });
+                const data = await res.json();
+
+                closeInputModal();
+
+                const oldMap = new Map(nodes.map(n => [n.id, n]));
+                nodes = data.nodes.map(n => {
+                    const prev = oldMap.get(n.id);
+                    if (prev) {
+                        return { ...n, phaseX: prev.phaseX, phaseY: prev.phaseY, speedX: prev.speedX, speedY: prev.speedY, ampX: prev.ampX, ampY: prev.ampY, renderX: prev.renderX, renderY: prev.renderY };
+                    }
+                    ensureFloatParams(n);
+                    return n;
+                });
+
+                renderAll();
+
+                const added = data.new_node;
+                smoothPanTo(added.x, added.y, Math.max(scale, 1.0));
+
+                const catsLabel = (added.categories || []).map(c => `#${c}`).join(' ');
+                if (added.opinions && added.opinions.length > 1) {
+                    expandedNodeIds.add(added.id);
+                    renderNodes();
+                    showToast(`'${added.text}' 카드에 ${added.grade} 의견 추가! (${catsLabel})`);
+                } else {
+                    showToast(`${added.emoji} '${added.text}' → ${catsLabel}에 등록되었습니다!`);
+                }
+            } finally {
+                submitBtn.disabled = false;
+                submitBtn.textContent = '마인드맵에 추가하기';
+            }
+        }
+
+        function renderAll() {
+            emptyGuide.classList.toggle('hidden', nodes.length > 0);
+            renderNodes();
+            renderLinesAndGroups();
+        }
+
+        function renderNodes() {
+            nodeLayer.innerHTML = '';
+            nodes.forEach(node => {
+                ensureFloatParams(node);
+                const opinions = node.opinions || [{ grade: node.grade, reason: node.reason }];
+                const cats = node.categories || [node.category || '일반/기타'];
+                const isExpanded = expandedNodeIds.has(node.id);
+
+                const el = document.createElement('div');
+                el.className = `craft-item px-3.5 py-2 flex flex-col gap-1.5 group ${isExpanded ? 'expanded' : ''}`;
+                el.style.left = `${node.renderX}px`;
+                el.style.top = `${node.renderY}px`;
+                el.style.borderColor = isExpanded ? node.color : '#e2e8f0';
+                el.dataset.id = node.id;
+
+                const topRow = document.createElement('div');
+                topRow.className = 'flex items-center gap-2 whitespace-nowrap';
+
+                const emojiSpan = document.createElement('span');
+                emojiSpan.className = 'text-base leading-none';
+                emojiSpan.textContent = node.emoji || '✨';
+
+                const titleSpan = document.createElement('span');
+                titleSpan.className = 'text-[15px] font-bold text-slate-800 hover:text-indigo-600 cursor-pointer';
+                titleSpan.textContent = node.text;
+                titleSpan.title = `카테고리: ${cats.join(', ')} (클릭하여 상세 보기)`;
+
+                topRow.append(emojiSpan, titleSpan);
+
+                // 다중 카테고리에 속한 경우 각 카테고리의 고유 컬러 도트 표시
+                if (cats.length > 1) {
+                    const dotsWrap = document.createElement('div');
+                    dotsWrap.className = 'flex items-center -space-x-1';
+                    cats.forEach(c => {
+                        const cColor = (categoryStyles[c] && categoryStyles[c].color) || node.color;
+                        const dot = document.createElement('span');
+                        dot.className = 'w-2 h-2 rounded-full ring-1 ring-white';
+                        dot.style.backgroundColor = cColor;
+                        dot.title = c;
+                        dotsWrap.appendChild(dot);
+                    });
+                    topRow.appendChild(dotsWrap);
+                }
+
+                if (opinions.length > 1) {
+                    const countBadge = document.createElement('span');
+                    countBadge.className = 'px-1.5 py-0.5 rounded-full bg-indigo-50 text-indigo-600 text-[10px] font-bold';
+                    countBadge.textContent = `${opinions.length}명`;
+                    topRow.appendChild(countBadge);
+                }
+
+                const toggleArrow = document.createElement('span');
+                toggleArrow.className = 'text-[10px] text-slate-400 ml-0.5';
+                toggleArrow.textContent = isExpanded ? '▲' : '▼';
+                topRow.appendChild(toggleArrow);
+
+                const delBtn = document.createElement('button');
+                delBtn.className = 'ml-1 text-[11px] text-slate-300 hover:text-rose-500 font-bold opacity-0 group-hover:opacity-100 transition-opacity';
+                delBtn.textContent = '✕';
+                delBtn.title = '삭제';
+                delBtn.onmousedown = (ev) => ev.stopPropagation();
+                delBtn.onclick = (ev) => {
+                    ev.stopPropagation();
+                    expandedNodeIds.delete(node.id);
+                    deleteNode(node.id);
+                };
+                topRow.appendChild(delBtn);
+
+                el.appendChild(topRow);
+
+                // 클릭 시 펼쳐지는 상세 영역: AI가 분류한 다중 카테고리 태그 + 학생 의견 리스트 + 나무위키 링크
+                if (isExpanded) {
+                    const detailBox = document.createElement('div');
+                    detailBox.className = 'pt-1.5 border-t border-slate-100 flex flex-col gap-1.5 min-w-[210px] max-w-[270px]';
+                    detailBox.onmousedown = (ev) => ev.stopPropagation();
+
+                    // AI 다중 카테고리 태그 영역
+                    const catTagsRow = document.createElement('div');
+                    catTagsRow.className = 'flex flex-wrap gap-1 mb-0.5';
+                    cats.forEach(c => {
+                        const cStyle = categoryStyles[c] || { color: node.color, emoji: '🏷️' };
+                        const tag = document.createElement('span');
+                        tag.className = 'px-1.5 py-0.5 rounded-md text-[10px] font-bold border';
+                        tag.style.color = cStyle.color;
+                        tag.style.borderColor = `${cStyle.color}40`;
+                        tag.style.backgroundColor = `${cStyle.color}10`;
+                        tag.textContent = `#${c}`;
+                        catTagsRow.appendChild(tag);
+                    });
+                    detailBox.appendChild(catTagsRow);
+
+                    opinions.forEach((op) => {
+                        const opItem = document.createElement('div');
+                        opItem.className = 'bg-slate-50 rounded-lg px-2.5 py-1.5 text-left border border-slate-100';
+
+                        const opHeader = document.createElement('div');
+                        opHeader.className = 'flex items-center justify-between gap-2 mb-0.5';
+
+                        const gradeTag = document.createElement('span');
+                        gradeTag.className = 'px-1.5 py-0.2 rounded bg-white border border-slate-200 text-[10px] font-bold text-indigo-600';
+                        gradeTag.textContent = op.grade;
+
+                        opHeader.appendChild(gradeTag);
+
+                        const reasonP = document.createElement('p');
+                        reasonP.className = 'text-[11px] text-slate-600 leading-snug whitespace-normal break-words';
+                        reasonP.textContent = op.reason;
+
+                        opItem.append(opHeader, reasonP);
+                        detailBox.appendChild(opItem);
+                    });
+
+                    const namuLink = document.createElement('a');
+                    namuLink.href = node.namu_url;
+                    namuLink.target = '_blank';
+                    namuLink.rel = 'noopener noreferrer';
+                    namuLink.className = 'mt-0.5 text-[11px] font-semibold text-emerald-600 hover:text-emerald-700 hover:underline flex items-center justify-end gap-1';
+                    namuLink.textContent = `나무위키 '${node.text}' 문서 열기 ↗`;
+                    namuLink.onclick = (ev) => ev.stopPropagation();
+
+                    detailBox.appendChild(namuLink);
+                    el.appendChild(detailBox);
+                }
+
+                el.addEventListener('click', (ev) => {
+                    ev.stopPropagation();
+                    if (hasMoved) return;
+                    if (expandedNodeIds.has(node.id)) {
+                        expandedNodeIds.delete(node.id);
+                    } else {
+                        expandedNodeIds.add(node.id);
+                    }
+                    renderNodes();
+                });
+
+                el.addEventListener('mousedown', (ev) => {
+                    ev.stopPropagation();
+                    startNodeDrag(ev.clientX, ev.clientY, node);
+                });
+                el.addEventListener('touchstart', (ev) => {
+                    ev.stopPropagation();
+                    const t = ev.touches[0];
+                    startNodeDrag(t.clientX, t.clientY, node);
+                }, { passive: true });
+
+                nodeLayer.appendChild(el);
+            });
+        }
+
+        // 2. 다중 카테고리별 연관 연결선 및 벤다이어그램식 교집합 대강 그룹 렌더링
+        function renderLinesAndGroups() {
+            lineLayer.innerHTML = '';
+            groupLayer.innerHTML = '';
+            svgDefs.innerHTML = '';
+
+            const isOverview = scale <= OVERVIEW_ZOOM_THRESHOLD;
+            const grouped = {};
+            const drawnEdges = new Set();
+
+            // 노드를 속한 모든 카테고리에 중복 등록
+            nodes.forEach(n => {
+                const cats = n.categories || [n.category || '일반/기타'];
+                cats.forEach(cat => {
+                    if (!grouped[cat]) grouped[cat] = [];
+                    grouped[cat].push(n);
+                });
+            });
+
+            Object.entries(grouped).forEach(([catName, catNodes], idx) => {
+                const cStyle = categoryStyles[catName] || { color: catNodes[0].color, emoji: catNodes[0].emoji || '🏷️' };
+                const color = cStyle.color;
+
+                // 각 카테고리 내부에서 가장 가까운 노드끼리 선 연결 (중복 카테고리면 두 그룹 모두와 이어짐)
+                if (catNodes.length >= 2 && !isOverview) {
+                    for (let i = 1; i < catNodes.length; i++) {
+                        let nearest = catNodes[0];
+                        let minDist = Infinity;
+                        for (let j = 0; j < i; j++) {
+                            const d = Math.hypot(
+                                (catNodes[i].renderX ?? catNodes[i].x) - (catNodes[j].renderX ?? catNodes[j].x),
+                                (catNodes[i].renderY ?? catNodes[i].y) - (catNodes[j].renderY ?? catNodes[j].y)
+                            );
+                            if (d < minDist) {
+                                minDist = d;
+                                nearest = catNodes[j];
+                            }
+                        }
+
+                        const edgeKey = [nearest.id, catNodes[i].id, catName].sort().join('_');
+                        if (!drawnEdges.has(edgeKey)) {
+                            drawnEdges.add(edgeKey);
+                            const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+                            line.setAttribute('x1', nearest.renderX ?? nearest.x);
+                            line.setAttribute('y1', nearest.renderY ?? nearest.y);
+                            line.setAttribute('x2', catNodes[i].renderX ?? catNodes[i].x);
+                            line.setAttribute('y2', catNodes[i].renderY ?? catNodes[i].y);
+                            line.setAttribute('stroke', color);
+                            line.setAttribute('stroke-opacity', '0.45');
+                            line.setAttribute('stroke-width', '2');
+                            line.setAttribute('stroke-linecap', 'round');
+                            lineLayer.appendChild(line);
+                        }
+                    }
+                }
+
+                // 일반 줌에서는 5개 이상일 때, 멀리 축소(isOverview)했을 때는 모든 카테고리를 부드러운 벤다이어그램 영역으로 표시
+                if (catNodes.length >= 5 || isOverview) {
+                    const xs = catNodes.map(n => n.renderX ?? n.x);
+                    const ys = catNodes.map(n => n.renderY ?? n.y);
+                    const minX = Math.min(...xs);
+                    const maxX = Math.max(...xs);
+                    const minY = Math.min(...ys);
+                    const maxY = Math.max(...ys);
+
+                    const cx = (minX + maxX) / 2;
+                    const cy = (minY + maxY) / 2;
+                    const rx = Math.max(isOverview ? 155 : 130, (maxX - minX) / 2 + 115);
+                    const ry = Math.max(isOverview ? 120 : 95, (maxY - minY) / 2 + 90);
+
+                    if (isOverview) {
+                        const gradId = `catGrad_${idx}`;
+                        const grad = document.createElementNS('http://www.w3.org/2000/svg', 'radialGradient');
+                        grad.setAttribute('id', gradId);
+                        grad.setAttribute('cx', '50%');
+                        grad.setAttribute('cy', '50%');
+                        grad.setAttribute('r', '50%');
+
+                        const stops = [
+                            { offset: '0%', opacity: '0.24' },
+                            { offset: '55%', opacity: '0.14' },
+                            { offset: '82%', opacity: '0.05' },
+                            { offset: '100%', opacity: '0' }
+                        ];
+                        stops.forEach(s => {
+                            const stop = document.createElementNS('http://www.w3.org/2000/svg', 'stop');
+                            stop.setAttribute('offset', s.offset);
+                            stop.setAttribute('stop-color', color);
+                            stop.setAttribute('stop-opacity', s.opacity);
+                            grad.appendChild(stop);
+                        });
+                        svgDefs.appendChild(grad);
+
+                        catNodes.forEach(n => {
+                            const nx = n.renderX ?? n.x;
+                            const ny = n.renderY ?? n.y;
+                            const blob = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+                            blob.setAttribute('cx', nx);
+                            blob.setAttribute('cy', ny);
+                            blob.setAttribute('r', '140');
+                            blob.setAttribute('fill', `url(#${gradId})`);
+                            groupLayer.appendChild(blob);
+                        });
+
+                        const mainAura = document.createElementNS('http://www.w3.org/2000/svg', 'ellipse');
+                        mainAura.setAttribute('cx', cx);
+                        mainAura.setAttribute('cy', cy);
+                        mainAura.setAttribute('rx', rx * 1.12);
+                        mainAura.setAttribute('ry', ry * 1.12);
+                        mainAura.setAttribute('fill', `url(#${gradId})`);
+                        groupLayer.appendChild(mainAura);
+
+                        const softRing = document.createElementNS('http://www.w3.org/2000/svg', 'ellipse');
+                        softRing.setAttribute('cx', cx);
+                        softRing.setAttribute('cy', cy);
+                        softRing.setAttribute('rx', rx * 0.9);
+                        softRing.setAttribute('ry', ry * 0.9);
+                        softRing.setAttribute('fill', 'none');
+                        softRing.setAttribute('stroke', color);
+                        softRing.setAttribute('stroke-opacity', '0.22');
+                        softRing.setAttribute('stroke-width', '2');
+                        softRing.setAttribute('stroke-dasharray', '4 8');
+                        groupLayer.appendChild(softRing);
+
+                        // 여러 카테고리가 겹칠 때 라벨이 서로 완전히 포개지지 않도록 미세 오프셋 적용
+                        const offsetAngle = idx * 1.1;
+                        const labelX = cx + Math.cos(offsetAngle) * 18;
+                        const labelY = cy + Math.sin(offsetAngle) * 16 + 6;
+                        const fontSize = Math.min(32, Math.round(19 / scale));
+
+                        const textHalo = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+                        textHalo.setAttribute('x', labelX);
+                        textHalo.setAttribute('y', labelY);
+                        textHalo.setAttribute('text-anchor', 'middle');
+                        textHalo.setAttribute('stroke', '#ffffff');
+                        textHalo.setAttribute('stroke-width', '6');
+                        textHalo.setAttribute('stroke-opacity', '0.88');
+                        textHalo.setAttribute('stroke-linejoin', 'round');
+                        textHalo.setAttribute('font-size', fontSize);
+                        textHalo.setAttribute('font-weight', '800');
+                        textHalo.textContent = `${cStyle.emoji} ${catName} (${catNodes.length})`;
+                        groupLayer.appendChild(textHalo);
+
+                        const label = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+                        label.setAttribute('x', labelX);
+                        label.setAttribute('y', labelY);
+                        label.setAttribute('text-anchor', 'middle');
+                        label.setAttribute('fill', color);
+                        label.setAttribute('font-size', fontSize);
+                        label.setAttribute('font-weight', '800');
+                        label.textContent = `${cStyle.emoji} ${catName} (${catNodes.length})`;
+                        groupLayer.appendChild(label);
+                    } else {
+                        const ellipse = document.createElementNS('http://www.w3.org/2000/svg', 'ellipse');
+                        ellipse.setAttribute('cx', cx);
+                        ellipse.setAttribute('cy', cy);
+                        ellipse.setAttribute('rx', rx);
+                        ellipse.setAttribute('ry', ry);
+                        ellipse.setAttribute('fill', color);
+                        ellipse.setAttribute('fill-opacity', '0.06');
+                        ellipse.setAttribute('stroke', color);
+                        ellipse.setAttribute('stroke-opacity', '0.45');
+                        ellipse.setAttribute('stroke-width', '1.8');
+                        ellipse.setAttribute('stroke-dasharray', '6 5');
+                        groupLayer.appendChild(ellipse);
+
+                        const label = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+                        label.setAttribute('x', cx);
+                        label.setAttribute('y', cy - ry - 10);
+                        label.setAttribute('text-anchor', 'middle');
+                        label.setAttribute('fill', color);
+                        label.setAttribute('font-size', '12');
+                        label.setAttribute('font-weight', '800');
+                        label.textContent = `${cStyle.emoji} ${catName} (${catNodes.length})`;
+                        groupLayer.appendChild(label);
+                    }
+                }
+            });
+        }
+
+        function startNodeDrag(clientX, clientY, node) {
+            draggingNode = node;
+            hasMoved = false;
+            startClientX = clientX;
+            startClientY = clientY;
+            startNodeX = node.x;
+            startNodeY = node.y;
+        }
+
+        window.addEventListener('mousemove', (e) => {
+            if (draggingNode) {
+                const dx = (e.clientX - startClientX) / scale;
+                const dy = (e.clientY - startClientY) / scale;
+                if (Math.hypot(dx, dy) > 2) hasMoved = true;
+
+                draggingNode.x = Math.round((startNodeX + dx) * 10) / 10;
+                draggingNode.y = Math.round((startNodeY + dy) * 10) / 10;
+                draggingNode.renderX = draggingNode.x;
+                draggingNode.renderY = draggingNode.y;
+            } else if (isPanning) {
+                panX = startPanX + (e.clientX - startClientX);
+                panY = startPanY + (e.clientY - startClientY);
+                updateCameraTransform();
+            }
+        });
+
+        window.addEventListener('mouseup', async () => {
+            if (isPanning) isPanning = false;
+            if (!draggingNode) return;
+
+            const movedNode = draggingNode;
+            draggingNode = null;
+            if (hasMoved) {
+                await fetch(`/api/nodes/${movedNode.id}`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ x: movedNode.x, y: movedNode.y })
+                });
+            }
+        });
+
+        async function deleteNode(id) {
+            const res = await fetch(`/api/nodes/${id}`, { method: 'DELETE' });
+            const data = await res.json();
+            const oldMap = new Map(nodes.map(n => [n.id, n]));
+            nodes = data.nodes.map(n => oldMap.get(n.id) || n);
+            renderAll();
+        }
+
+        async function clearAllNodes() {
+            if (nodes.length === 0) return;
+            const res = await fetch('/api/nodes', { method: 'DELETE' });
+            const data = await res.json();
+            nodes = data.nodes;
+            renderAll();
+            showToast('화면을 비웠습니다.');
+        }
+    </script>
+</body>
+</html>
+"""
+
+
+# ==============================================================================
+# 파이썬 내장 HTTP 서버 핸들러
+# ==============================================================================
+
+class MindMapHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def _send_json(self, data, status=200):
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(json.dumps(data, ensure_ascii=False).encode("utf-8"))
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path_only = parsed.path
+        if path_only == "/api/nodes":
+            self._send_json({
+                "nodes": nodes_storage,
+                "categories": PREDEFINED_CATEGORIES
+            })
+        elif path_only == "/api/search_namu":
+            params = urllib.parse.parse_qs(parsed.query)
+            q = params.get("q", [""])[0]
+            candidates = search_namu_candidates(q)
+            self._send_json({"candidates": candidates})
+        elif path_only == "/favicon.ico":
+            self.send_response(204)
+            self.end_headers()
+        else:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(HTML_TEMPLATE.encode("utf-8"))
+
+    def do_POST(self):
+        if self.path == "/api/nodes":
+            length = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            grade = str(body.get("grade", "")).strip()
+            category = str(body.get("category", "기타")).strip()
+            text = str(body.get("text", "")).strip()
+            reason = str(body.get("reason", "")).strip()
+            namu_url = str(body.get("namu_url", "")).strip() or f"https://namu.wiki/w/{urllib.parse.quote(text)}"
+
+            if not grade or not text or not reason:
+                self._send_json({"error": "학년/반, 좋아하는 것, 이유를 모두 입력해주세요."}, 400)
+                return
+
+            cat_style = get_category_style(category)
+
+            existing_node = next(
+                (n for n in nodes_storage if n["text"].replace(" ", "").lower() == text.replace(" ", "").lower()),
+                None
+            )
+            if existing_node:
+                if "opinions" not in existing_node:
+                    existing_node["opinions"] = [{"grade": existing_node["grade"], "reason": existing_node["reason"]}]
+                existing_node["opinions"].append({"grade": grade, "reason": reason})
+                if category not in existing_node["categories"] and len(existing_node["categories"]) < 3:
+                    existing_node["categories"].append(category)
+                self._send_json({
+                    "nodes": nodes_storage,
+                    "new_node": existing_node
+                }, 201)
+                return
+
+            x, y = calculate_initial_position([category])
+
+            new_node = {
+                "id": random.randint(100000, 999999),
+                "grade": grade,
+                "text": text,
+                "reason": reason,
+                "opinions": [{"grade": grade, "reason": reason}],
+                "categories": [category],
+                "category": category,
+                "emoji": cat_style["emoji"],
+                "color": cat_style["color"],
+                "x": x,
+                "y": y,
+                "namu_url": namu_url
+            }
+            nodes_storage.append(new_node)
+            self._send_json({
+                "nodes": nodes_storage,
+                "new_node": new_node
+            }, 201)
+
+    def do_PUT(self):
+        if self.path.startswith("/api/nodes/"):
+            node_id = int(self.path.split("/")[-1])
+            length = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            for n in nodes_storage:
+                if n["id"] == node_id:
+                    n["x"] = body.get("x", n["x"])
+                    n["y"] = body.get("y", n["y"])
+                    break
+            self._send_json({"success": True})
+
+    def do_DELETE(self):
+        global nodes_storage
+        if self.path == "/api/nodes":
+            nodes_storage = []
+            self._send_json({"nodes": []})
+        elif self.path.startswith("/api/nodes/"):
+            node_id = int(self.path.split("/")[-1])
+            nodes_storage = [n for n in nodes_storage if n["id"] != node_id]
+            self._send_json({"nodes": nodes_storage})
+
+
+if __name__ == "__main__":
+    PORT = 8080
+    server = HTTPServer(("127.0.0.1", PORT), MindMapHandler)
+    url = f"http://127.0.0.1:{PORT}"
+
+    print("=" * 55)
+    print(f"🧠 스마트 마인드맵(다중 카테고리 AI) 실행: {url}")
+    print("🛑 종료하려면 VS Code 터미널에서 Ctrl + C 를 누르세요.")
+    print("=" * 55)
+
+    threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n마인드맵 서버를 종료합니다.")
+        server.server_close()
